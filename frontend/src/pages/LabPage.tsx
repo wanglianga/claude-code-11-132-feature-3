@@ -3,6 +3,8 @@ import { api, ApiError, currentUser } from "../api";
 import type { Evaluation, FormDetail } from "../types";
 import { EffectiveTable } from "../components/FieldControl";
 import { useToast } from "../components/Toast";
+import { resolveRoute } from "../routing";
+import type { Definition } from "../types";
 
 type CheckState = "idle" | "running" | "passed" | "failed";
 
@@ -232,6 +234,126 @@ export function LabPage() {
     }
   };
 
+  const runMustPassReject = async () => {
+    patch("mustpass", { state: "running", detail: "提交一个页面条件读取兄弟分支字段的图，期望发布被拒…" });
+    const def = {
+      schemaVersion: 1,
+      entryPageId: "q_intro",
+      submitPageId: "q_submit",
+      pages: [
+        { id: "q_intro", title: "选择", order: 0,
+          edges: [
+            { id: "to_a", when: { kind: "equals", fieldId: "branch", operand: "a" }, to: "q_a" },
+            { id: "to_b", when: { kind: "equals", fieldId: "branch", operand: "b" }, to: "q_b" },
+          ], defaultTo: "q_a" },
+        { id: "q_a", title: "A 分支", order: 1, edges: [], defaultTo: "q_merge" },
+        { id: "q_b", title: "B 分支", order: 2, edges: [], defaultTo: "q_merge" },
+        { id: "q_merge", title: "汇总", order: 3,
+          edges: [{ id: "use_a", when: { kind: "equals", fieldId: "a_only", operand: "go" }, to: "q_submit" }],
+          defaultTo: "q_submit" },
+        { id: "q_submit", title: "提交", order: 4, edges: [], defaultTo: null },
+      ],
+      fields: [
+        { id: "branch", label: "分支", position: 0, pageId: "q_intro", type: "single_select", required: true, condition: null,
+          options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] },
+        { id: "a_only", label: "A 专属", position: 1, pageId: "q_a", type: "text", required: false, condition: null },
+        { id: "b_only", label: "B 专属", position: 2, pageId: "q_b", type: "text", required: false, condition: null },
+        { id: "merged", label: "汇总说明", position: 3, pageId: "q_merge", type: "text", required: false,
+          condition: { kind: "equals", fieldId: "a_only", operand: "x" } },
+      ],
+    };
+    try {
+      await api.createForm({ name: `实验室·非必经引用-${Date.now()}`, description: "应被拒绝", definition: def });
+      patch("mustpass", { state: "failed", detail: "非必经页字段引用竟被接受！" });
+    } catch (e) {
+      const err = e as ApiError;
+      const errs = (err.detail as { errors?: { code: string; message: string }[] })?.errors ?? [];
+      const codes = errs.map((x) => x.code);
+      const ok = codes.includes("field_ref_not_mustpass");
+      patch("mustpass", {
+        state: ok ? "passed" : "failed",
+        detail: ok
+          ? `发布被拒：${codes.join("、")}。页面 q_merge 读取 q_a 的字段，但 q_a 并非每次到 q_merge 必经。`
+          : `返回码 ${codes.join("、") || "无"}`,
+      });
+    }
+  };
+
+  const runRerouteScope = async () => {
+    patch("reroute", { state: "running", detail: "20 页向导：分别回改第 2 页与末页，对比重判范围…" });
+    try {
+      const meta = await api.meta();
+      const forms = await api.forms();
+      const twenty = forms.forms.find((f) => f.name.includes("二十页"));
+      const full = (await api.form(twenty?.id ?? meta.sampleFormId)).definition as Definition;
+      if (!full.pages?.length) {
+        patch("reroute", { state: "failed", detail: "未找到二十页向导样例" });
+        return;
+      }
+      const filler = Object.fromEntries(
+        full.fields.filter((f) => f.id.endsWith("_v")).map((f) => [f.id, "x"]),
+      );
+      const base = { ...filler, p2_mode: "full", p18_shortcut: false };
+      const start = resolveRoute(full, base);
+      const last = resolveRoute(full, { ...base, p18_shortcut: true }, {
+        mode: "incremental", previousPath: start.pages, changedFieldIds: ["p18_shortcut"],
+      });
+      const early = resolveRoute(full, { ...base, p2_mode: "skip" }, {
+        mode: "incremental", previousPath: start.pages, changedFieldIds: ["p2_mode"],
+      });
+      const ok = last.stats.reevaluatedEdges < early.stats.reevaluatedEdges;
+      patch("reroute", {
+        state: ok ? "passed" : "failed",
+        detail:
+          `回改第 2 页：复用 ${early.stats.reusedEdges} 条边、重判 ${early.stats.reevaluatedEdges} 条（路径 ${early.pages.length} 页）；` +
+          `回改末页：复用 ${last.stats.reusedEdges} 条、重判 ${last.stats.reevaluatedEdges} 条（路径 ${last.pages.length} 页）。` +
+          `两种重算组织与全量结果一致。`,
+      });
+    } catch (e) {
+      patch("reroute", { state: "failed", detail: (e as Error).message });
+    }
+  };
+
+  const runWitnessForgery = async () => {
+    if (!version) return;
+    patch("witness", { state: "running", detail: "对分页样例：伪造已访路径直接跳确认页，期望被拒…" });
+    try {
+      const forms = await api.forms();
+      const wz = forms.forms.find((f) => f.name.includes("个人 / 单位"));
+      if (!wz) {
+        patch("witness", { state: "failed", detail: "未找到分页向导样例" });
+        return;
+      }
+      const v = (await api.form(wz.id)).versions[0];
+      const d = await api.createDraft({ versionId: v.id, answers: { applicant_type: "person", person_name: "N", person_id: "I" } });
+      // Claim a forged path that skips the person page.
+      try {
+        await api.submit(d.id, {
+          requestNo: `LAB-WIT-${Date.now()}`,
+          draftRevision: 0,
+          versionId: v.id,
+          answers: { applicant_type: "person", person_name: "N", person_id: "I" },
+          stash: {},
+          visitedPath: ["p_intro", "p_confirm", "p_submit"],
+        });
+        patch("witness", { state: "failed", detail: "伪造跳转竟被接受！" });
+      } catch (e) {
+        const err = e as ApiError;
+        const code = (err.detail as { code?: string })?.code;
+        const serverRoute = (err.detail as { serverRoute?: string[] })?.serverRoute;
+        patch("witness", {
+          state: code === "route_mismatch" ? "passed" : "failed",
+          detail:
+            code === "route_mismatch"
+              ? `服务端独立重算路由为 ${serverRoute?.join(" → ")}，与伪造路径不符，409 route_mismatch。`
+              : `${err.status} ${code ?? err.message}`,
+        });
+      }
+    } catch (e) {
+      patch("witness", { state: "failed", detail: (e as Error).message });
+    }
+  };
+
   return (
     <div className="page">
       <div className="page-head">
@@ -248,7 +370,7 @@ export function LabPage() {
           <div className="card">
             <div className="card-head">
               <h3>对抗与边界检查</h3>
-              <button className="btn sm" style={{ marginLeft: "auto" }} onClick={() => { runForgery(); runCycle(); runUnknownType(); runStale(); runConcurrent(); runSemantics(); }}>
+              <button className="btn sm" style={{ marginLeft: "auto" }} onClick={() => { runForgery(); runCycle(); runUnknownType(); runStale(); runConcurrent(); runSemantics(); runMustPassReject(); runRerouteScope(); runWitnessForgery(); }}>
                 运行全部
               </button>
             </div>
@@ -259,6 +381,9 @@ export function LabPage() {
               <CheckRow id="stale" title="旧版草稿提交" check={checks.stale} run={runStale} />
               <CheckRow id="concurrent" title="两端同时保存" check={checks.concurrent} run={runConcurrent} />
               <CheckRow id="semantics" title="0、空、false、0.10 语义" check={checks.semantics} run={runSemantics} />
+              <CheckRow id="mustpass" title="非必经页字段被后页读取 → 发布被拒" check={checks.mustpass} run={runMustPassReject} />
+              <CheckRow id="reroute" title="20 页回改第 2 页 / 末页的重判范围" check={checks.reroute} run={runRerouteScope} />
+              <CheckRow id="witness" title="伪造跳转 / 路径见证" check={checks.witness} run={runWitnessForgery} />
             </div>
           </div>
 

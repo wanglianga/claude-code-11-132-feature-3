@@ -97,8 +97,12 @@ def _parse_decimal_literal(value, scale: int):
         raise ValueError(str(e))
 
 
-def validate_definitions(fields: list) -> list:
-    """Return list of errors; empty means publishable."""
+def validate_definitions(fields: list, definition: dict | None = None) -> list:
+    """Return list of errors; empty means publishable.
+
+    ``definition`` is needed when the form has a paged wizard layout
+    (``definition["pages"]``); without it only the flat field checks run.
+    """
     errors = []
     if not isinstance(fields, list) or not fields:
         return [err("fields", "表单至少需要一个字段")]
@@ -182,6 +186,13 @@ def validate_definitions(fields: list) -> list:
     cycle_errs = _detect_cycles(dep_edges)
     for cyc in cycle_errs:
         errors.append(err("cycle", "显示条件依赖存在环: " + " → ".join(cyc), cycle=cyc))
+
+    # Paged wizard layout (page graph, routing edges, must-pass references).
+    # Imported lazily because pages.py depends on this module's helpers.
+    if isinstance(fields, list):
+        from .pages import validate_layout
+
+        errors.extend(validate_layout(fields, definition if isinstance(definition, dict) else {"fields": fields}))
 
     return errors
 

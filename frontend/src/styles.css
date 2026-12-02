@@ -359,6 +359,32 @@ input.invalid, select.invalid { border-color: var(--danger); background: #fff9f7
 
 .scroll-x { overflow-x: auto; }
 
+/* ---- paged wizard ---- */
+.route-trail {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+}
+.route-node {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 10px; border: 1px solid var(--line, var(--surface-2));
+  border-radius: 999px; background: var(--surface); cursor: pointer;
+  font-size: 12px; color: var(--ink-2); transition: all .12s ease;
+}
+.route-node:hover { border-color: var(--accent); }
+.route-node.done { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent-ink); }
+.route-node.cur { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.route-node.todo { opacity: .7; }
+.route-node .route-idx {
+  display: inline-flex; width: 18px; height: 18px; align-items: center; justify-content: center;
+  border-radius: 50%; background: rgba(0,0,0,.12); font-family: var(--mono); font-size: 10px;
+}
+.route-node.cur .route-idx { background: rgba(255,255,255,.28); }
+
+.page-edit-card {
+  border: 1px solid var(--surface-2); border-radius: 10px;
+  padding: 10px 12px; margin-top: 8px; background: var(--surface);
+}
+.hidden-note { padding: 4px 0; border-bottom: 1px dashed var(--surface-2); }
+
 @media (max-width: 860px) {
   .app { grid-template-columns: 1fr; }
   .rail { position: static; height: auto; flex-direction: row; align-items: center; overflow-x: auto; padding: 12px; }

@@ -242,6 +242,7 @@ export function FieldEditor({
   index,
   total,
   fields,
+  pages,
   onChange,
   onMove,
   onRemove,
@@ -250,6 +251,7 @@ export function FieldEditor({
   index: number;
   total: number;
   fields: FieldDef[];
+  pages?: { id: string; title: string }[];
   onChange: (f: FieldDef) => void;
   onMove: (dir: -1 | 1) => void;
   onRemove: () => void;
@@ -314,6 +316,17 @@ export function FieldEditor({
             <input type="checkbox" checked={field.required} onChange={(e) => update({ required: e.target.checked })} />
             必填
           </label>
+          {pages && pages.length > 0 && (
+            <div>
+              <label className="field-label">所属页面</label>
+              <select value={field.pageId ?? ""} onChange={(e) => update({ pageId: e.target.value })}>
+                <option value="">（未分配）</option>
+                {pages.map((p) => (
+                  <option key={p.id} value={p.id}>{p.title}（{p.id}）</option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         {field.type === "decimal" && (

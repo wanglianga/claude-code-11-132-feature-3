@@ -22,11 +22,29 @@ export interface FieldDef {
   condition: CondExpr | null;
   options?: FieldOption[];
   scale?: number;
+  pageId?: string;
+}
+
+export interface EdgeDef {
+  id: string;
+  when: CondExpr;
+  to: string;
+}
+
+export interface PageDef {
+  id: string;
+  title: string;
+  order: number;
+  edges: EdgeDef[];
+  defaultTo: string | null;
 }
 
 export interface Definition {
   schemaVersion: 1;
   fields: FieldDef[];
+  pages?: PageDef[];
+  entryPageId?: string;
+  submitPageId?: string;
 }
 
 export interface ValidationError {
@@ -34,7 +52,38 @@ export interface ValidationError {
   message: string;
   fieldId?: string;
   refId?: string;
+  refPage?: string;
+  pageId?: string;
   cycle?: string[];
+}
+
+export interface RouteStep {
+  page: string;
+  to: string | null;
+  via: string;
+}
+
+export interface RouteStats {
+  mode: "full" | "incremental";
+  edgesEvaluated: number;
+  reusedEdges: number;
+  reevaluatedEdges: number;
+  divergedAt: number | null;
+}
+
+export interface RouteResult {
+  pages: string[];
+  steps: RouteStep[];
+  pageValues: Record<string, Record<string, unknown>>;
+  stats: RouteStats;
+  landing?: { page: string; reason: string };
+}
+
+export interface LayoutSummary {
+  paged: boolean;
+  entryPageId?: string;
+  submitPageId?: string;
+  pages?: { id: string; title: string; order: number; fields: string[]; edges: EdgeDef[]; defaultTo: string | null }[];
 }
 
 export interface FormSummary {
@@ -62,6 +111,8 @@ export interface FormDetail extends FormSummary {
   validationErrors: ValidationError[];
   graph: { deps: Record<string, string[]>; order: string[] };
   versions: VersionSummary[];
+  paged?: boolean;
+  layout?: LayoutSummary;
 }
 
 export interface VersionDetail {
@@ -74,6 +125,8 @@ export interface VersionDetail {
   graph: { deps: Record<string, string[]>; order: string[] };
   planStatus: string;
   evalMode: "compiled" | "interpreted";
+  paged?: boolean;
+  layout?: LayoutSummary;
 }
 
 export interface Evaluation {
@@ -96,6 +149,16 @@ export interface Draft {
   createdAt: string;
   updatedAt: string;
   evaluation?: Evaluation;
+  paged?: boolean;
+  contentAnchor?: string;
+  visitedPath?: string[];
+  currentPage?: string | null;
+  routeWitness?: RouteResult | null;
+  route?: RouteResult;
+  landing?: { page: string; reason: string };
+  pathChanged?: boolean;
+  submitted?: boolean;
+  submissionId?: string;
 }
 
 export interface SubmissionSummary {

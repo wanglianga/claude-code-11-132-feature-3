@@ -12,8 +12,9 @@ from typing import Any
 
 from . import auth, db
 from .core import engine as eng
+from .core import pages as pages_core
 from .core.model import compute_graph, validate_definitions
-from .core.seed import HOUSEHOLD_FORM_ID, sample_definition
+from .core.seed import HOUSEHOLD_FORM_ID, TWENTY_FORM_ID, WIZARD_FORM_ID, sample_definition
 from .services import forms as forms_svc
 from .services import drafts as drafts_svc
 from .services import submissions as subs_svc
@@ -72,6 +73,7 @@ class SaveDraftStateBody(BaseModel):
     expectedRevision: int
     answers: dict[str, Any] = Field(default_factory=dict)
     stash: dict[str, Any] = Field(default_factory=dict)
+    currentPage: str | None = None
 
 
 class SubmitBody(BaseModel):
@@ -80,6 +82,17 @@ class SubmitBody(BaseModel):
     versionId: str | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
     stash: dict[str, Any] = Field(default_factory=dict)
+    # Client's claimed legal page sequence (optional): the server independently
+    # recomputes the route and rejects any mismatch as a forged jump.
+    visitedPath: list[str] | None = None
+
+
+class RouteBody(BaseModel):
+    answers: dict[str, Any] = Field(default_factory=dict)
+    previousPath: list[str] | None = None
+    changedFieldIds: list[str] | None = None
+    currentPage: str | None = None
+    mode: str = Field(default="auto")  # "auto" | "full" | "incremental"
 
 
 class BenchBody(BaseModel):
@@ -116,6 +129,8 @@ def meta():
         "noticeNo": "XJ-2026-0001",
         "engine": ENGINE_LABEL,
         "sampleFormId": str(HOUSEHOLD_FORM_ID),
+        "wizardFormId": str(WIZARD_FORM_ID),
+        "twentyPageFormId": str(TWENTY_FORM_ID),
     }
 
 
@@ -131,7 +146,7 @@ def list_forms(user=Depends(auth.current_user)):
 def create_form(body: DefinitionBody, user=Depends(auth.current_user)):
     if user["role"] != "designer":
         raise HTTPException(403, {"code": "role", "message": "仅设计者可创建登记表"})
-    errors = validate_definitions(body.definition.get("fields") or [])
+    errors = validate_definitions(body.definition.get("fields") or [], body.definition)
     if errors:
         raise HTTPException(422, {"code": "invalid_definition", "errors": errors})
     return forms_svc.create_form(body.name, body.description, body.definition, user["username"])
@@ -146,7 +161,7 @@ def get_form(form_id: str, user=Depends(auth.current_user)):
 def save_form_draft(form_id: str, body: SaveDraftBody, user=Depends(auth.current_user)):
     if user["role"] != "designer":
         raise HTTPException(403, {"code": "role", "message": "仅设计者可编辑登记表"})
-    errors = validate_definitions(body.definition.get("fields") or [])
+    errors = validate_definitions(body.definition.get("fields") or [], body.definition)
     if errors:
         raise HTTPException(422, {"code": "invalid_definition", "errors": errors})
     return forms_svc.save_draft(form_id, body.name, body.description, body.definition, user["username"])
@@ -155,7 +170,7 @@ def save_form_draft(form_id: str, body: SaveDraftBody, user=Depends(auth.current
 @app.post("/api/forms/{form_id}/validate")
 def validate_form(form_id: str, body: ValidateBody, user=Depends(auth.current_user)):
     fields = body.definition.get("fields") or []
-    errors = validate_definitions(fields)
+    errors = validate_definitions(fields, body.definition)
     graph = compute_graph(fields) if fields and not errors else {"deps": {}, "order": []}
     return {"errors": errors, "graph": graph}
 
@@ -191,6 +206,63 @@ def evaluate_version(version_id: str, body: AnswersBody, user=Depends(auth.curre
     return eng.present_result(version["definition"], result)
 
 
+@app.post("/api/versions/{version_id}/route")
+def route_version(version_id: str, body: RouteBody, user=Depends(auth.current_user)):
+    """Reinterpret the page route from the entry page.
+
+    ``mode="full"`` always re-walks the whole route; ``mode="incremental"`` (with
+    ``previousPath`` + ``changedFieldIds``) reuses the stored prefix up to the
+    earliest affected edge and recomputes only the suffix.  Both return the same
+    legal page sequence.
+    """
+    version = forms_svc.get_version_raw(version_id)
+    definition = version["definition"]
+    if not pages_core.has_pages(definition):
+        raise HTTPException(400, {"code": "not_paged", "message": "该版本不是分页向导"})
+    previous = None
+    changed = None
+    if body.mode == "incremental" and body.previousPath is not None:
+        previous = {"pages": body.previousPath, "steps": [], "pageValues": {}}
+        changed = body.changedFieldIds or []
+    route = pages_core.resolve_route(definition, body.answers, previous=previous, changed_field_ids=changed)
+    landing, reason = pages_core.landing_page(definition, route, body.currentPage)
+    active, dropped = pages_core.active_answers(definition, body.answers, route)
+    out = pages_core.present_route(definition, route)
+    out["landing"] = {"page": landing, "reason": reason}
+    out["droppedAnswers"] = sorted(dropped)
+    out["stash"] = dropped
+    # Also report the page-level effective set, which is exactly what submit will see.
+    result = pages_core.evaluate_route(definition, active, route)
+    out["evaluation"] = eng.present_result(definition, result)
+    return out
+
+
+@app.post("/api/forms/{form_id}/route")
+def route_form(form_id: str, body: RouteBody, user=Depends(auth.current_user)):
+    """Design-time route preview against the live (possibly unpublished) definition."""
+    form = forms_svc.get_form_raw(form_id)
+    definition = form.get("definition") or {}
+    if not pages_core.has_pages(definition):
+        raise HTTPException(400, {"code": "not_paged", "message": "该登记表不是分页向导"})
+    previous = None
+    changed = None
+    if body.mode == "incremental" and body.previousPath is not None:
+        previous = {"pages": body.previousPath, "steps": [], "pageValues": {}}
+        changed = body.changedFieldIds or []
+    route = pages_core.resolve_route(definition, body.answers, previous=previous, changed_field_ids=changed)
+    landing, reason = pages_core.landing_page(definition, route, body.currentPage)
+    out = pages_core.present_route(definition, route)
+    out["landing"] = {"page": landing, "reason": reason}
+    return out
+
+
+@app.get("/api/drafts/{draft_id}/restore")
+def restore_draft(draft_id: str, user=Depends(auth.current_user)):
+    """Restore a paged draft: re-check the visited path against the current
+    definition and land on the earliest page that needs refilling."""
+    return drafts_svc.restore_draft(draft_id)
+
+
 @app.post("/api/forms/{form_id}/preview")
 def preview_form(form_id: str, body: AnswersBody, user=Depends(auth.current_user)):
     """Design preview evaluates the live draft definition with interpreted semantics."""
@@ -216,7 +288,7 @@ def get_draft(draft_id: str, user=Depends(auth.current_user)):
 
 @app.put("/api/drafts/{draft_id}")
 def save_draft(draft_id: str, body: SaveDraftStateBody, user=Depends(auth.current_user)):
-    return drafts_svc.save_draft(draft_id, body.expectedRevision, body.answers, body.stash)
+    return drafts_svc.save_draft(draft_id, body.expectedRevision, body.answers, body.stash, body.currentPage)
 
 
 # ---------------------------------------------------------------- submissions
@@ -225,7 +297,14 @@ def save_draft(draft_id: str, body: SaveDraftStateBody, user=Depends(auth.curren
 @app.post("/api/drafts/{draft_id}/submit")
 def submit_draft(draft_id: str, body: SubmitBody, user=Depends(auth.current_user)):
     return subs_svc.submit(
-        draft_id, body.requestNo, body.draftRevision, body.answers, body.stash, user["username"], body.versionId
+        draft_id,
+        body.requestNo,
+        body.draftRevision,
+        body.answers,
+        body.stash,
+        user["username"],
+        body.versionId,
+        body.visitedPath,
     )
 
 

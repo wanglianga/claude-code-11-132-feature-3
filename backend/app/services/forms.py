@@ -8,8 +8,16 @@ import uuid
 from fastapi import HTTPException
 
 from ..core import engine as eng
+from ..core import pages as pages_core
 from ..core.model import compute_graph, validate_definitions
-from ..core.seed import HOUSEHOLD_FORM_ID, sample_definition
+from ..core.seed import (
+    HOUSEHOLD_FORM_ID,
+    TWENTY_FORM_ID,
+    WIZARD_FORM_ID,
+    sample_definition,
+    twenty_page_definition,
+    wizard_definition,
+)
 from ..db import get_pool
 
 
@@ -25,28 +33,48 @@ def _one(cur):
 
 
 def bootstrap_sample():
-    """Insert the fictional household sample once (as a published v1)."""
+    """Insert the fictional samples once (each as a published v1)."""
+    _bootstrap_one(
+        HOUSEHOLD_FORM_ID,
+        "家用辅助器具登记表（虚构样例）",
+        "虚构登记样例：用于演示随答案变化的显示条件。不连接任何真实政务系统。",
+        sample_definition(),
+    )
+    _bootstrap_one(
+        WIZARD_FORM_ID,
+        "个人 / 单位登记向导（分页样例）",
+        "分页向导样例：入口问个人或单位，个人直接到确认，单位经经办人页到确认。切换主体后旧分支答案退出申请。",
+        wizard_definition(),
+    )
+    _bootstrap_one(
+        TWENTY_FORM_ID,
+        "二十页向导（回改演示）",
+        "20 页分页样例：第 2 页与第 18 页各带分支，用于对比回改早期页与末页时的重新判断范围与路径变动。",
+        twenty_page_definition(),
+    )
+
+
+def _bootstrap_one(form_id, name, description, definition):
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(720132001)")
-            cur.execute("SELECT id FROM form_definition WHERE id = %s", (str(HOUSEHOLD_FORM_ID),))
+            cur.execute("SELECT id FROM form_definition WHERE id = %s", (str(form_id),))
             if cur.fetchone():
                 # Definition exists but v1 (or its plan) may be missing from an
                 # interrupted prior boot; repair it idempotently.
                 cur.execute(
                     "SELECT id FROM form_version WHERE form_id=%s ORDER BY revision LIMIT 1",
-                    (str(HOUSEHOLD_FORM_ID),),
+                    (str(form_id),),
                 )
                 existing = cur.fetchone()
                 needs_repair = existing is None
-                definition = sample_definition()
                 if needs_repair:
                     vid = uuid.uuid4()
                     cur.execute(
                         "INSERT INTO form_version "
                         "(id,form_id,revision,definition,definition_hash,published_engine,created_by) "
                         "VALUES (%s,%s,1,%s,%s,'compiled','admin') ON CONFLICT DO NOTHING",
-                        (str(vid), str(HOUSEHOLD_FORM_ID), json.dumps(definition, ensure_ascii=False),
+                        (str(vid), str(form_id), json.dumps(definition, ensure_ascii=False),
                          eng.definition_hash(definition)),
                     )
                     conn.commit()
@@ -61,14 +89,13 @@ def bootstrap_sample():
                     if not pr or pr[0] != "ready":
                         build_plan(latest)
                 return
-            definition = sample_definition()
             cur.execute(
                 "INSERT INTO form_definition (id,name,description,definition,revision,status,updated_by) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                 (
-                    str(HOUSEHOLD_FORM_ID),
-                    "家用辅助器具登记表（虚构样例）",
-                    "虚构登记样例：用于演示随答案变化的显示条件。不连接任何真实政务系统。",
+                    str(form_id),
+                    name,
+                    description,
                     json.dumps(definition, ensure_ascii=False),
                     1,
                     "published",
@@ -81,7 +108,7 @@ def bootstrap_sample():
                 "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                 (
                     str(vid),
-                    str(HOUSEHOLD_FORM_ID),
+                    str(form_id),
                     1,
                     json.dumps(definition, ensure_ascii=False),
                     eng.definition_hash(definition),
@@ -111,7 +138,7 @@ def list_forms():
 
 
 def create_form(name, description, definition, username):
-    errors = validate_definitions(definition.get("fields") or [])
+    errors = validate_definitions(definition.get("fields") or [], definition)
     if errors:
         raise HTTPException(422, {"code": "invalid_definition", "errors": errors})
     fid = uuid.uuid4()
@@ -124,6 +151,30 @@ def create_form(name, description, definition, username):
             )
         conn.commit()
     return get_form(str(fid))
+
+
+def _layout_summary(definition: dict) -> dict:
+    """Compact layout description for the UI (pages, entry/submit, field map)."""
+    if not pages_core.has_pages(definition):
+        return {"paged": False}
+    pfm = pages_core.page_field_map(definition)
+    pages = sorted(definition.get("pages") or [], key=lambda p: (p.get("order", 0), p.get("id", "")))
+    return {
+        "paged": True,
+        "entryPageId": definition.get("entryPageId") or (pages[0]["id"] if pages else None),
+        "submitPageId": definition.get("submitPageId"),
+        "pages": [
+            {
+                "id": p.get("id"),
+                "title": p.get("title"),
+                "order": p.get("order"),
+                "fields": [f["id"] for f in pfm.get(p.get("id"), [])],
+                "edges": p.get("edges") or [],
+                "defaultTo": p.get("defaultTo"),
+            }
+            for p in pages
+        ],
+    }
 
 
 def get_form_raw(form_id: str) -> dict:
@@ -147,11 +198,14 @@ def get_form_raw(form_id: str) -> dict:
 
 def get_form(form_id: str):
     form = get_form_raw(form_id)
-    fields = (form.get("definition") or {}).get("fields") or []
-    errors = validate_definitions(fields)
+    definition = form.get("definition") or {}
+    fields = definition.get("fields") or []
+    errors = validate_definitions(fields, definition)
     graph = compute_graph(fields) if fields and not errors else {"deps": {}, "order": []}
     form["validationErrors"] = errors
     form["graph"] = graph
+    form["paged"] = pages_core.has_pages(definition)
+    form["layout"] = _layout_summary(definition)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -188,7 +242,7 @@ def publish(form_id, username):
     definition = form.get("definition")
     if not definition:
         raise HTTPException(422, {"code": "no_definition", "message": "没有可发布的定义"})
-    errors = validate_definitions(definition.get("fields") or [])
+    errors = validate_definitions(definition.get("fields") or [], definition)
     if errors:
         raise HTTPException(422, {"code": "invalid_definition", "errors": errors})
     revision = int(form["revision"]) + 1
@@ -270,9 +324,11 @@ def get_version(version_id: str):
     version = get_version_raw(version_id)
     definition = version.pop("definition")
     fields = definition.get("fields") or []
-    errors = validate_definitions(fields)
+    errors = validate_definitions(fields, definition)
     version["definition"] = definition
     version["graph"] = compute_graph(fields) if fields and not errors else {"deps": {}, "order": []}
+    version["paged"] = pages_core.has_pages(definition)
+    version["layout"] = _layout_summary(definition)
     plan = get_plan(version_id)
     version["planStatus"] = "ready" if plan else "none"
     version["evalMode"] = "compiled" if plan else "interpreted"

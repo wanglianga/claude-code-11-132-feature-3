@@ -42,7 +42,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  meta: () => request<{ agency: string; noticeNo: string; engine: string; sampleFormId: string }>("/meta"),
+  meta: () => request<{ agency: string; noticeNo: string; engine: string; sampleFormId: string; wizardFormId?: string; twentyPageFormId?: string }>("/meta"),
   accounts: () => request<{ accounts: import("./types").Account[] }>("/accounts"),
   me: () => request<{ username: string; displayName: string; role: string }>("/me"),
   forms: () => request<{ forms: import("./types").FormSummary[] }>("/forms"),
@@ -75,9 +75,30 @@ export const api = {
   createDraft: (body: { versionId: string; answers: Record<string, unknown>; stash?: Record<string, unknown> }) =>
     request<import("./types").Draft>("/drafts", { method: "POST", body: JSON.stringify(body) }),
   draft: (id: string) => request<import("./types").Draft>(`/drafts/${id}`),
-  saveDraft: (id: string, body: { expectedRevision: number; answers: Record<string, unknown>; stash: Record<string, unknown> }) =>
+  restoreDraft: (id: string) => request<import("./types").Draft>(`/drafts/${id}/restore`),
+  routeVersion: (versionId: string, body: {
+    answers: Record<string, unknown>;
+    previousPath?: string[] | null;
+    changedFieldIds?: string[] | null;
+    currentPage?: string | null;
+    mode?: "full" | "incremental";
+  }) => request<import("./types").RouteResult & {
+    pageValues: Record<string, Record<string, string | boolean | null>>;
+    droppedAnswers: string[];
+    stash: Record<string, unknown>;
+    evaluation: import("./types").Evaluation;
+    landing: { page: string; reason: string };
+  }>(`/versions/${versionId}/route`, { method: "POST", body: JSON.stringify(body) }),
+  routeForm: (formId: string, body: {
+    answers: Record<string, unknown>;
+    previousPath?: string[] | null;
+    changedFieldIds?: string[] | null;
+    currentPage?: string | null;
+    mode?: "full" | "incremental";
+  }) => request<import("./types").RouteResult>(`/forms/${formId}/route`, { method: "POST", body: JSON.stringify(body) }),
+  saveDraft: (id: string, body: { expectedRevision: number; answers: Record<string, unknown>; stash: Record<string, unknown>; currentPage?: string | null }) =>
     request<import("./types").Draft>(`/drafts/${id}`, { method: "PUT", body: JSON.stringify(body) }),
-  submit: (id: string, body: { requestNo: string; draftRevision: number; versionId?: string; answers: Record<string, unknown>; stash: Record<string, unknown> }) =>
+  submit: (id: string, body: { requestNo: string; draftRevision: number; versionId?: string; answers: Record<string, unknown>; stash: Record<string, unknown>; visitedPath?: string[] }) =>
     request<{
       submissionId: string;
       idempotentReplay: boolean;
@@ -85,6 +106,7 @@ export const api = {
       versionRevision: number;
       engineUsed?: string;
       ignoredHidden?: string[];
+      pathWitness?: { pages: string[]; steps: { page: string; to: string | null; via: string }[]; entryPageId: string; submitPageId: string; verified: boolean } | null;
     }>(`/drafts/${id}/submit`, { method: "POST", body: JSON.stringify(body) }),
   submissions: (formId?: string) =>
     request<{ submissions: import("./types").SubmissionSummary[] }>(

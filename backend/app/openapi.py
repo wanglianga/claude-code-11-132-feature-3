@@ -4,9 +4,9 @@ from fastapi.openapi.utils import get_openapi
 TAGS = [
     {"name": "meta", "description": "健康检查、本地账号与样例元信息"},
     {"name": "forms", "description": "设计器：读取/保存定义、校验、发布不可变版本"},
-    {"name": "engine", "description": "条件求值：服务端复核、编译计划重建、性能对照"},
-    {"name": "drafts", "description": "草稿：绑定版本、乐观锁保存、隐藏字段暂存"},
-    {"name": "submissions", "description": "正式提交：幂等请求号、服务端复核、列表"},
+    {"name": "engine", "description": "条件求值：服务端复核、编译计划重建、性能对照、分页路由重解释"},
+    {"name": "drafts", "description": "草稿：绑定版本、乐观锁保存、隐藏字段暂存、分页向导恢复/复核"},
+    {"name": "submissions", "description": "正式提交：幂等请求号、服务端重跑路由、路径见证、列表"},
 ]
 
 
@@ -31,12 +31,14 @@ def install(app):
                     op.setdefault("tags", ["forms"])
                 if path.startswith("/api/versions") or path.startswith("/api/forms/{form_id}/preview") or path == "/api/bench" or path.endswith("/bench"):
                     op.setdefault("tags", ["engine"])
-                elif path.startswith("/api/drafts"):
+                elif path.startswith("/api/drafts") or path.endswith("/restore"):
                     op.setdefault("tags", ["drafts"])
                 elif path.startswith("/api/submissions"):
                     op.setdefault("tags", ["submissions"])
                 elif path in ("/api/health", "/api/meta", "/api/accounts", "/api/me"):
                     op.setdefault("tags", ["meta"])
+                elif "/route" in path:
+                    op.setdefault("tags", ["engine"])
         schema.setdefault("components", {}).setdefault("securitySchemes", {})["LocalUser"] = {
             "type": "apiKey",
             "in": "header",

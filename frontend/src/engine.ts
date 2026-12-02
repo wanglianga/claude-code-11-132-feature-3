@@ -1,36 +1,17 @@
 // Client-side conditional form engine — must match backend semantics exactly.
 import { DecimalError, formatMinor, parseMinor } from "./decimal";
+import type {
+  CondExpr,
+  Definition,
+  FieldDef,
+  FieldOption,
+  FieldType,
+  PageDef,
+  RouteResult,
+  RouteStep,
+} from "./types";
 
-export type FieldType = "text" | "boolean" | "single_select" | "decimal";
-
-export interface FieldOption {
-  value: string;
-  label: string;
-}
-
-export type CondExpr =
-  | { kind: "and"; items: CondExpr[] }
-  | { kind: "or"; items: CondExpr[] }
-  | { kind: "not"; item: CondExpr }
-  | { kind: "isEmpty"; fieldId: string }
-  | { kind: "equals"; fieldId: string; operand: unknown }
-  | { kind: "num"; fieldId: string; op: "lt" | "le" | "gt" | "ge"; operand: unknown };
-
-export interface FieldDef {
-  id: string;
-  label: string;
-  position: number;
-  type: FieldType;
-  required: boolean;
-  condition: CondExpr | null;
-  options?: FieldOption[];
-  scale?: number;
-}
-
-export interface Definition {
-  schemaVersion: 1;
-  fields: FieldDef[];
-}
+export type { CondExpr, Definition, FieldDef, FieldOption, FieldType, PageDef, RouteResult, RouteStep };
 
 export type Value = string | boolean | null;
 export type AnswerMap = Record<string, unknown>;
@@ -44,7 +25,7 @@ export interface EffectiveResult {
   order: string[];
 }
 
-function canonical(field: FieldDef, raw: unknown): { ok: boolean; value: Value; code?: string; message?: string } {
+export function canonical(field: FieldDef, raw: unknown): { ok: boolean; value: Value; code?: string; message?: string } {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   switch (field.type) {
     case "text":

@@ -6,7 +6,7 @@ import { useToast } from "../components/Toast";
 
 export function HomePage() {
   const [forms, setForms] = useState<FormSummary[]>([]);
-  const [meta, setMeta] = useState<{ agency: string; noticeNo: string; engine: string; sampleFormId: string } | null>(null);
+  const [meta, setMeta] = useState<{ agency: string; noticeNo: string; engine: string; sampleFormId: string; wizardFormId?: string; twentyPageFormId?: string } | null>(null);
   const [name, setName] = useState("");
   const toast = useToast();
 
@@ -44,6 +44,8 @@ export function HomePage() {
 
   const sample = forms.find((f) => meta && f.id === meta.sampleFormId);
   const others = forms.filter((f) => !meta || f.id !== meta.sampleFormId);
+  const wizardSamples = others.filter((f) => meta && (f.id === meta.wizardFormId || f.id === meta.twentyPageFormId));
+  const rest = others.filter((f) => !wizardSamples.includes(f));
 
   return (
     <div className="page">
@@ -80,7 +82,23 @@ export function HomePage() {
                   </div>
                 </div>
               )}
-              {others.map((f) => (
+              {wizardSamples.map((f) => (
+                <div key={f.id} className="row between" style={{ padding: "12px 0", borderBottom: "1px solid var(--surface-2)" }}>
+                  <div>
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong>{f.name}</strong>
+                      <span className="chip accent">分页向导</span>
+                      <span className="chip">{f.versionCount} 个版本</span>
+                    </div>
+                    <p className="hint" style={{ margin: "4px 0 0", maxWidth: 520 }}>{f.description}</p>
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    <Link className="btn sm" href={`#/design/${f.id}`}>设计</Link>
+                    <Link className="btn sm primary" href={`#/fill/${f.id}`}>填写</Link>
+                  </div>
+                </div>
+              ))}
+              {rest.map((f) => (
                 <div key={f.id} className="row between" style={{ padding: "12px 0", borderBottom: "1px solid var(--surface-2)" }}>
                   <div>
                     <strong>{f.name}</strong>

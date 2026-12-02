@@ -3,9 +3,12 @@ import { evaluate } from "../engine";
 import { api } from "../api";
 import type { Definition, FormDetail, ValidationError } from "../types";
 import { FieldEditor, makeField, normalizeDefinition } from "../components/FieldEditor";
+import { PageLayoutCard } from "../components/PageLayoutCard";
 import { FillForm } from "../components/FillForm";
+import { FieldControl } from "../components/FieldControl";
 import { useFillSession } from "../hooks/useFillSession";
 import { useToast } from "../components/Toast";
+import { resolveRoute, hasPages } from "../routing";
 import type { FieldType } from "../types";
 
 export function DesignerPage({ formId }: { formId: string }) {
@@ -167,6 +170,7 @@ export function DesignerPage({ formId }: { formId: string }) {
                 index={i}
                 total={definition.fields.length}
                 fields={definition.fields}
+                pages={definition.pages?.map((p) => ({ id: p.id, title: p.title }))}
                 onChange={(nf) => updateField(i, nf)}
                 onMove={(d) => move(i, d)}
                 onRemove={() => remove(i)}
@@ -182,6 +186,7 @@ export function DesignerPage({ formId }: { formId: string }) {
           </div>
 
           <div className="stack">
+            <PageLayoutCard definition={definition} onChange={setDefinition} />
             <GraphCard definition={definition} />
             <VersionsCard form={form} />
           </div>
@@ -278,6 +283,60 @@ function topo(def: Definition): string[] {
   return out.length === ids.size ? out : [];
 }
 
+function WizardPreview({
+  definition,
+  answers,
+  setAnswer,
+}: {
+  definition: Definition;
+  answers: Record<string, unknown>;
+  setAnswer: (fid: string, v: unknown) => void;
+}) {
+  const [pageIdx, setPageIdx] = useState(0);
+  const route = resolveRoute(definition, answers);
+  const idx = Math.min(pageIdx, route.pages.length - 1);
+  const currentPage = route.pages[idx];
+  const fields = definition.fields.filter((f) => f.pageId === currentPage);
+  const isSubmit = currentPage === definition.submitPageId;
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="card">
+        <div className="card-head">
+          <h3>预览路径</h3>
+          <span className="chip accent" style={{ marginLeft: "auto" }}>第 {idx + 1} / {route.pages.length} 步</span>
+        </div>
+        <div className="card-body" style={{ paddingTop: 10 }}>
+          <div className="route-trail">
+            {route.pages.map((pid, i) => (
+              <button key={pid} type="button" className={`route-node ${i === idx ? "cur" : i < idx ? "done" : "todo"}`} onClick={() => setPageIdx(i)}>
+                <span className="route-idx">{i + 1}</span>
+                <span className="route-title">{definition.pages?.find((p) => p.id === pid)?.title ?? pid}</span>
+              </button>
+            ))}
+          </div>
+          <div className="hint" style={{ marginTop: 8 }}>
+            条件边：取第一条成立者；都不成立走默认边。改上方答案会即时重算路径。
+          </div>
+        </div>
+      </div>
+      <div className="card form-sheet">
+        <div className="card-head"><h3>{definition.pages?.find((p) => p.id === currentPage)?.title ?? currentPage}</h3></div>
+        <div className="card-body">
+          {fields.length === 0 && <div className="empty">{isSubmit ? "提交页（无字段）" : "本页无字段"}</div>}
+          {fields.map((f) => (
+            <div className="form-field" key={f.id}>
+              <label className="q">{f.label}{f.required && <span className="req-mark">*</span>}</label>
+              <div style={{ marginTop: 7 }}>
+                <FieldControl field={f} value={answers[f.id] ?? null} onChange={(v) => setAnswer(f.id, v)} invalid={false} disabled={isSubmit} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function VersionsCard({ form }: { form: FormDetail }) {
   return (
     <div className="card">
@@ -365,6 +424,26 @@ function PreviewPane({
   }, [previewAnswers, setPreviewAnswers]);
   // FillForm renders against local evaluation computed by the shared engine.
   session.local = evaluate(definition, previewAnswers, null);
+
+  if (hasPages(definition)) {
+    return (
+      <div>
+        <div className="alert info" style={{ marginBottom: 14 }}>
+          预览使用与填写、服务端复核相同的路由语义（未发布定义）。下方面板显示按当前答案从入口页走出的合法页面路径。
+          <span style={{ marginLeft: 8 }} className={`chip ${serverParity === "same" ? "ok" : serverParity === "diff" ? "danger" : "warn"}`}>
+            {serverParity === "same" ? "本地与服务端有效集合一致" : serverParity === "diff" ? "服务端预览不一致" : "核对中…"}
+          </span>
+        </div>
+        <WizardPreview definition={definition} answers={previewAnswers} setAnswer={(fid, v) => {
+          const next = { ...previewAnswers };
+          if (v === null || v === undefined) delete next[fid];
+          else next[fid] = v;
+          setPreviewAnswers(next);
+        }} />
+      </div>
+    );
+  }
+
   return (
     <div>
       <div className="alert info" style={{ marginBottom: 14 }}>

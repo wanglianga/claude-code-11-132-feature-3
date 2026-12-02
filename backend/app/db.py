@@ -57,8 +57,17 @@ CREATE TABLE IF NOT EXISTS draft (
     revision       integer NOT NULL DEFAULT 0,
     created_by     text NOT NULL DEFAULT '',
     created_at     timestamptz NOT NULL DEFAULT now(),
-    updated_at     timestamptz NOT NULL DEFAULT now()
+    updated_at     timestamptz NOT NULL DEFAULT now(),
+    content_anchor text,
+    visited_path   jsonb,
+    current_page   text,
+    route_witness  jsonb
 );
+
+ALTER TABLE draft ADD COLUMN IF NOT EXISTS content_anchor text;
+ALTER TABLE draft ADD COLUMN IF NOT EXISTS visited_path jsonb;
+ALTER TABLE draft ADD COLUMN IF NOT EXISTS current_page text;
+ALTER TABLE draft ADD COLUMN IF NOT EXISTS route_witness jsonb;
 
 CREATE TABLE IF NOT EXISTS submission (
     id              uuid PRIMARY KEY,
@@ -74,8 +83,15 @@ CREATE TABLE IF NOT EXISTS submission (
     engine_used     text NOT NULL DEFAULT 'compiled',
     created_by      text NOT NULL,
     created_at      timestamptz NOT NULL DEFAULT now(),
+    content_anchor  text,
+    visited_path    jsonb,
+    route_witness   jsonb,
     UNIQUE (created_by, request_no)
 );
+
+ALTER TABLE submission ADD COLUMN IF NOT EXISTS content_anchor text;
+ALTER TABLE submission ADD COLUMN IF NOT EXISTS visited_path jsonb;
+ALTER TABLE submission ADD COLUMN IF NOT EXISTS route_witness jsonb;
 
 CREATE INDEX IF NOT EXISTS submission_form_idx ON submission(form_id, created_at DESC);
 

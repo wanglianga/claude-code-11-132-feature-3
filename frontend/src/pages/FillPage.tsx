@@ -2,23 +2,28 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "../api";
 import type { Evaluation, FormDetail, VersionDetail } from "../types";
 import type { Definition } from "../engine";
+import { hasPages } from "../routing";
 import { FillForm } from "../components/FillForm";
+import { WizardForm } from "../components/WizardForm";
 import { EffectiveTable } from "../components/FieldControl";
 import { useFillSession, clearStash, makeRequestNo } from "../hooks/useFillSession";
 import { useToast } from "../components/Toast";
+
+interface SubmitResult {
+  submissionId: string;
+  idempotentReplay: boolean;
+  effective: Record<string, unknown>;
+  engineUsed?: string;
+  ignoredHidden?: string[];
+  pathWitness?: { pages: string[]; steps: { page: string; to: string | null; via: string }[]; verified: boolean } | null;
+}
 
 export function FillPage({ formId }: { formId: string }) {
   const [form, setForm] = useState<FormDetail | null>(null);
   const [versionId, setVersionId] = useState<string>("");
   const [draftId, setDraftId] = useState<string>("");
   const [busy, setBusy] = useState(false);
-  const [submitted, setSubmitted] = useState<null | {
-    submissionId: string;
-    idempotentReplay: boolean;
-    effective: Record<string, unknown>;
-    engineUsed?: string;
-    ignoredHidden?: string[];
-  }>(null);
+  const [submitted, setSubmitted] = useState<null | SubmitResult>(null);
   const [submitErrors, setSubmitErrors] = useState<Evaluation["errors"] | null>(null);
   const [version, setVersion] = useState<VersionDetail | null>(null);
   const toast = useToast();
@@ -64,6 +69,7 @@ export function FillPage({ formId }: { formId: string }) {
 
   const definition: Definition = version.definition;
   const latest = form.versions[0];
+  const paged = hasPages(definition);
 
   return (
     <div className="page">
@@ -72,6 +78,7 @@ export function FillPage({ formId }: { formId: string }) {
           <h1 className="page-title">{form.name}</h1>
           <p className="page-desc">
             本地账号填写 · 绑定不可变版本 v{version.revision} · 求值：{version.evalMode === "compiled" ? "编译条件计划" : "即时解释"}
+            {paged && <span className="chip accent" style={{ marginLeft: 8 }}>分页向导 · {definition.pages?.length} 页</span>}
           </p>
           <div className="row wrap" style={{ marginTop: 10, gap: 8 }}>
             <span className="chip info">版本 v{version.revision}</span>
@@ -146,9 +153,9 @@ function FillWorkspace({
   draftId: string;
   definition: Definition;
   versionId: string;
-  submitted: null | { submissionId: string; idempotentReplay: boolean; effective: Record<string, unknown>; engineUsed?: string; ignoredHidden?: string[] };
+  submitted: null | SubmitResult;
   submitErrors: Evaluation["errors"] | null;
-  onSubmitted: (s: { submissionId: string; idempotentReplay: boolean; effective: Record<string, unknown>; engineUsed?: string; ignoredHidden?: string[] }) => void;
+  onSubmitted: (s: SubmitResult) => void;
   onErrors: (e: Evaluation["errors"]) => void;
 }) {
   const session = useFillSession(draftId, definition);
@@ -156,6 +163,7 @@ function FillWorkspace({
   const [serverEval, setServerEval] = useState<Evaluation | null>(null);
   const [requestNo, setRequestNo] = useState(makeRequestNo());
   const [staleVersion, setStaleVersion] = useState<string | null>(null);
+  const paged = hasPages(definition);
   const toast = useToast();
 
   const submit = async () => {
@@ -166,12 +174,18 @@ function FillWorkspace({
       // use the revision returned by the save, not the stale closure value.
       const saved = await session.save();
       if (!saved) return;
+      // For a paged form, transmit only on-route answers and the visited path.
+      // Off-route (dropped branch) values stay in the local stash and are never
+      // sent — otherwise the server would (correctly) reject them as unvisited.
+      const visitedPath = paged ? session.route?.pages : undefined;
+      const sendAnswers = paged ? (session.activeAnswers ?? session.answers) : session.answers;
       const res = await api.submit(draftId, {
         requestNo,
         draftRevision: saved.revision,
         versionId,
-        answers: session.answers,
-        stash: session.stash,
+        answers: sendAnswers,
+        stash: paged ? session.displayStash ?? session.stash : session.stash,
+        ...(visitedPath ? { visitedPath } : {}),
       });
       setServerEval({
         visible: Object.keys(res.effective),
@@ -181,7 +195,7 @@ function FillWorkspace({
         ignoredUnknown: [],
       });
       onSubmitted(res);
-      toast.push(res.idempotentReplay ? "同一请求号重放：返回原提交结果" : "提交成功（服务端已复核有效答案）", "ok");
+      toast.push(res.idempotentReplay ? "同一请求号重放：返回原提交结果" : "提交成功（服务端已复核有效答案与路径）", "ok");
       setRequestNo(makeRequestNo());
     } catch (e: unknown) {
       const err = e as ApiError;
@@ -191,7 +205,7 @@ function FillWorkspace({
         toast.push("提交未通过校验，请看具体字段错误", "err");
       } else if (err.status === 409) {
         const d = err.detail as { code?: string } | undefined;
-        if (d?.code === "stale_version") {
+        if (d?.code === "stale_version" || d?.code === "version_changed") {
           setStaleVersion(err.message);
         }
         toast.push(err.message, "err");
@@ -204,8 +218,17 @@ function FillWorkspace({
   };
 
   const serverCheck = async () => {
-    const ev = await api.evaluateVersion(versionId, session.answers);
-    setServerEval(ev);
+    if (paged) {
+      const ev = await api.routeVersion(versionId, {
+        answers: session.answers,
+        currentPage: session.currentPage,
+        mode: "full",
+      });
+      setServerEval(ev.evaluation);
+    } else {
+      const ev = await api.evaluateVersion(versionId, session.answers);
+      setServerEval(ev);
+    }
   };
 
   if (session.loading) return <div className="empty">加载草稿…</div>;
@@ -215,7 +238,7 @@ function FillWorkspace({
     <div className="stack" style={{ gap: 16 }}>
       {staleVersion && (
         <div className="alert warn">
-          <strong>版本已更新：</strong>{staleVersion}
+          <strong>版本或内容已变化：</strong>{staleVersion}
           <div style={{ marginTop: 8 }}>
             <button className="btn sm" onClick={() => window.location.reload()}>
               重新加载最新版本
@@ -236,25 +259,56 @@ function FillWorkspace({
           <strong>提交成功</strong> · 编号 <span className="mono">{submitted.submissionId.slice(0, 8)}</span>
           {submitted.idempotentReplay && <span className="chip warn" style={{ marginLeft: 8 }}>重放</span>}
           {submitted.engineUsed && <span className="chip" style={{ marginLeft: 8 }}>求值 {submitted.engineUsed}</span>}
+          {submitted.pathWitness && <span className="chip ok" style={{ marginLeft: 8 }}>路径见证 {submitted.pathWitness.pages.length} 页</span>}
           <div className="small" style={{ marginTop: 6 }}>
             服务端只接受提交当时显示且通过校验的字段。以下为正式记录中的有效答案：
           </div>
           <div style={{ marginTop: 8 }}>
             <EffectiveTable effective={submitted.effective as Evaluation["effective"]} visible={Object.keys(submitted.effective)} definition={definition} />
           </div>
+          {submitted.pathWitness && (
+            <div className="small" style={{ marginTop: 8 }}>
+              <strong>路径见证：</strong>
+              <span className="mono">{submitted.pathWitness.pages.join(" → ")}</span>
+            </div>
+          )}
           {submitted.ignoredHidden && submitted.ignoredHidden.length > 0 && (
             <div className="small" style={{ marginTop: 6 }}>已丢弃的隐藏字段：{submitted.ignoredHidden.join("、")}</div>
           )}
         </div>
       )}
 
-      <FillForm definition={definition} session={session} submittedErrors={submitErrors} />
+      {paged ? (
+        <WizardForm definition={definition} session={session} disabled={!!submitted} />
+      ) : (
+        <FillForm definition={definition} session={session} submittedErrors={submitErrors} />
+      )}
 
       <div className="card">
         <div className="card-head">
           <h3>草稿与提交</h3>
           <span className="sub" style={{ marginLeft: "auto" }}>
             revision {session.revision} · {session.lastSavedAt ? `已保存 ${session.lastSavedAt}` : "未保存"}
+            {paged && session.route && (
+              <>
+                {" · "}
+                <button
+                  type="button"
+                  className="btn sm"
+                  style={{ marginLeft: 6 }}
+                  onClick={() => {
+                    session.setRerouteMode(session.rerouteMode === "incremental" ? "full" : "incremental");
+                    session.rerouteNow(session.rerouteMode === "incremental" ? "full" : "incremental");
+                  }}
+                  title="切换路由重算组织：局部（复用前缀）↔ 全量（从入口重解释）"
+                >
+                  重算：{session.rerouteMode === "incremental" ? "局部" : "全量"}
+                </button>
+                <button type="button" className="btn sm" style={{ marginLeft: 4 }} onClick={() => session.restore().catch(() => {})}>
+                  按当前定义复核并恢复
+                </button>
+              </>
+            )}
           </span>
         </div>
         <div className="card-body">
@@ -292,7 +346,11 @@ function FillWorkspace({
                 <span className={`chip ${serverEval.errors.length ? "danger" : "ok"}`}>
                   {serverEval.errors.length ? `${serverEval.errors.length} 个错误` : "通过"}
                 </span>
-                <span className="chip info" style={{ marginLeft: "auto" }}>与本地有效集合{JSON.stringify(serverEval.visible) === JSON.stringify(session.local.visible) ? "一致" : "不一致"}</span>
+                <span className="chip info" style={{ marginLeft: "auto" }}>
+                  {paged
+                    ? `路径 ${session.route?.pages.length ?? "?"} 页 · 服务端同语义`
+                    : `与本地有效集合${JSON.stringify(serverEval.visible) === JSON.stringify(session.local.visible) ? "一致" : "不一致"}`}
+                </span>
               </div>
               <EffectiveTable effective={serverEval.effective} visible={serverEval.visible} definition={definition} />
               {serverEval.ignoredHidden.length > 0 && (

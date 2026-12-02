@@ -12,7 +12,17 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.core import engine as eng  # noqa: E402
-from app.core.seed import HOUSEHOLD_FORM_ID, sample_definition  # noqa: E402
+from app.core import pages as pages_core  # noqa: E402
+from app.core.model import validate_definitions  # noqa: E402
+from app.core.seed import (  # noqa: E402
+    HOUSEHOLD_FORM_ID,
+    TWENTY_FORM_ID,
+    WIZARD_FORM_ID,
+    reject_template_definition,
+    sample_definition,
+    twenty_page_definition,
+    wizard_definition,
+)
 from app import main as appmain  # noqa: E402
 from app import db as appdb  # noqa: E402
 
@@ -340,3 +350,239 @@ def test_backend_matches_shared_parity_fixtures():
         assert presented["effective"] == case["effective"], i
         assert [{"fieldId": e["fieldId"], "code": e["code"]} for e in r["errors"]] == case["errors"], i
         assert r["ignoredHidden"] == case["ignoredHidden"], i
+
+
+# --------------------------------------------------------------- paged wizard
+
+
+def _person_answers():
+    return {"applicant_type": "person", "person_name": "N", "person_id": "I"}
+
+
+def _org_answers():
+    return {"applicant_type": "org", "org_name": "O", "org_code": "C", "handler_name": "H", "handler_phone": "P"}
+
+
+def test_wizard_and_twenty_samples_seeded(client):
+    forms = client.get("/api/forms").json()["forms"]
+    ids = {str(f["id"]) for f in forms}
+    assert str(WIZARD_FORM_ID) in ids
+    assert str(TWENTY_FORM_ID) in ids
+    w = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()
+    assert w["paged"] is True
+    assert w["validationErrors"] == []
+    assert [p["id"] for p in w["layout"]["pages"]] == ["p_intro", "p_person", "p_org", "p_handler", "p_confirm", "p_submit"]
+
+
+def test_route_person_skips_handler_org_visits_it(client, house_version):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    rp = client.post(f"/api/versions/{v}/route", json={"answers": _person_answers(), "mode": "full"}, headers={"X-User": "clerk"}).json()
+    assert rp["pages"] == ["p_intro", "p_person", "p_confirm", "p_submit"]
+    assert "p_handler" not in rp["pages"]
+    ro = client.post(f"/api/versions/{v}/route", json={"answers": _org_answers(), "mode": "full"}, headers={"X-User": "clerk"}).json()
+    assert ro["pages"] == ["p_intro", "p_org", "p_handler", "p_confirm", "p_submit"]
+
+
+def test_incremental_and_full_reroute_agree(client):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    prev = client.post(f"/api/versions/{v}/route", json={"answers": _org_answers(), "mode": "full"}, headers={"X-User": "clerk"}).json()["pages"]
+    inc = client.post(
+        f"/api/versions/{v}/route",
+        json={"answers": _person_answers(), "mode": "incremental", "previousPath": prev, "changedFieldIds": ["applicant_type"], "currentPage": "p_org"},
+        headers={"X-User": "clerk"},
+    ).json()
+    full = client.post(f"/api/versions/{v}/route", json={"answers": _person_answers(), "mode": "full"}, headers={"X-User": "clerk"}).json()
+    assert inc["pages"] == full["pages"]
+    assert inc["stats"]["mode"] == "incremental"
+
+
+def test_org_to_person_drops_handler_answers_and_submits_person_only(client):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    mixed = {**_person_answers(), "handler_name": "H", "handler_phone": "P"}
+    d = client.post("/api/drafts", json={"versionId": v, "answers": mixed}, headers={"X-User": "clerk"}).json()
+    # The handler answers are off-route -> stashed locally, not active.
+    assert "handler_name" in d["stash"]
+    assert d["route"]["pages"] == ["p_intro", "p_person", "p_confirm", "p_submit"]
+    # Submit the dirty answers directly -> rejected as unvisited values.
+    r = client.post(
+        f"/api/drafts/{d['id']}/submit",
+        json={"requestNo": "REQ-" + str(uuid.uuid4()), "draftRevision": 0, "answers": mixed, "stash": {}},
+        headers={"X-User": "clerk"},
+    )
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "unvisited_values"
+    # Clean submit succeeds with a path witness.
+    r2 = client.post(
+        f"/api/drafts/{d['id']}/submit",
+        json={
+            "requestNo": "REQ-" + str(uuid.uuid4()),
+            "draftRevision": 0,
+            "answers": _person_answers(),
+            "stash": {},
+            "visitedPath": ["p_intro", "p_person", "p_confirm", "p_submit"],
+        },
+        headers={"X-User": "clerk"},
+    )
+    assert r2.status_code == 200, r2.text
+    body = r2.json()
+    assert body["pathWitness"]["pages"] == ["p_intro", "p_person", "p_confirm", "p_submit"]
+    assert "handler_name" not in body["effective"]
+
+
+def test_forged_visited_path_rejected(client):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    d = client.post("/api/drafts", json={"versionId": v, "answers": _person_answers()}, headers={"X-User": "clerk"}).json()
+    r = client.post(
+        f"/api/drafts/{d['id']}/submit",
+        json={
+            "requestNo": "REQ-" + str(uuid.uuid4()),
+            "draftRevision": 0,
+            "answers": _person_answers(),
+            "stash": {},
+            "visitedPath": ["p_intro", "p_confirm", "p_submit"],
+        },
+        headers={"X-User": "clerk"},
+    )
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "route_mismatch"
+    assert detail["serverRoute"] == ["p_intro", "p_person", "p_confirm", "p_submit"]
+
+
+def test_submitted_draft_is_frozen(client):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    d = client.post("/api/drafts", json={"versionId": v, "answers": _person_answers()}, headers={"X-User": "clerk"}).json()
+    r = client.post(
+        f"/api/drafts/{d['id']}/submit",
+        json={"requestNo": "REQ-" + str(uuid.uuid4()), "draftRevision": 0, "answers": _person_answers(), "stash": {}},
+        headers={"X-User": "clerk"},
+    )
+    assert r.status_code == 200, r.text
+    r2 = client.put(f"/api/drafts/{d['id']}", json={"expectedRevision": 0, "answers": _person_answers(), "stash": {}}, headers={"X-User": "clerk"})
+    assert r2.status_code == 409
+    assert r2.json()["detail"]["code"] == "already_submitted"
+    r3 = client.get(f"/api/drafts/{d['id']}/restore", headers={"X-User": "clerk"})
+    assert r3.status_code == 409
+    assert r3.json()["detail"]["code"] == "already_submitted"
+
+
+def test_publish_rejects_field_reading_sibling_branch():
+    d = reject_template_definition()
+    errs = validate_definitions(d["fields"], d)
+    codes = {e["code"] for e in errs}
+    assert "field_ref_not_mustpass" in codes
+    assert "edge_ref_not_mustpass" in codes
+    bad = next(e for e in errs if e["code"] == "field_ref_not_mustpass")
+    assert bad["refPage"] == "q_a"
+
+
+def test_publish_rejects_route_cycle_and_dead_end():
+    cyc = {
+        "schemaVersion": 1,
+        "entryPageId": "a",
+        "submitPageId": "s",
+        "pages": [
+            {"id": "a", "title": "A", "order": 0,
+             "edges": [{"id": "back", "when": {"kind": "equals", "fieldId": "f", "operand": True}, "to": "a"}],
+             "defaultTo": "b"},
+            {"id": "b", "title": "B", "order": 1, "edges": [], "defaultTo": "s"},
+            {"id": "s", "title": "S", "order": 2, "edges": [], "defaultTo": None},
+        ],
+        "fields": [{"id": "f", "label": "F", "position": 0, "pageId": "a", "type": "boolean", "required": True, "condition": None}],
+    }
+    codes = {e["code"] for e in validate_definitions(cyc["fields"], cyc)}
+    assert "route_cycle" in codes
+
+    dead = {
+        "schemaVersion": 1,
+        "entryPageId": "a",
+        "submitPageId": "s",
+        "pages": [
+            {"id": "a", "title": "A", "order": 0, "edges": [], "defaultTo": "b"},
+            {"id": "b", "title": "B", "order": 1, "edges": [], "defaultTo": "b"},  # dead end, self-loop
+            {"id": "s", "title": "S", "order": 2, "edges": [], "defaultTo": None},
+        ],
+        "fields": [
+            {"id": "fa", "label": "FA", "position": 0, "pageId": "a", "type": "text", "required": False, "condition": None},
+            {"id": "fb", "label": "FB", "position": 1, "pageId": "b", "type": "text", "required": False, "condition": None},
+        ],
+    }
+    codes2 = {e["code"] for e in validate_definitions(dead["fields"], dead)}
+    assert "route_cycle" in codes2 or "page_dead_end" in codes2
+
+
+def test_twenty_page_edit_two_versus_last_scope():
+    tw = twenty_page_definition()
+    filler = {f["id"]: "x" for f in tw["fields"] if f["id"].endswith("_v")}
+    base = dict(filler, p2_mode="full", p18_shortcut=False)
+    start = pages_core.resolve_route(tw, base)
+    last = pages_core.resolve_route(tw, dict(base, p18_shortcut=True), previous=start, changed_field_ids=["p18_shortcut"])
+    early = pages_core.resolve_route(tw, dict(base, p2_mode="skip"), previous=start, changed_field_ids=["p2_mode"])
+    # Both agree with a fresh full reroute.
+    assert last["pages"] == pages_core.resolve_route(tw, dict(base, p18_shortcut=True))["pages"]
+    assert early["pages"] == pages_core.resolve_route(tw, dict(base, p2_mode="skip"))["pages"]
+    # Editing the last page reuses more of the prefix than editing page 2.
+    assert last["stats"]["reusedEdges"] > early["stats"]["reusedEdges"]
+    assert "w19" not in last["pages"]
+    assert "w03" not in early["pages"]
+
+
+def test_route_parity_fixtures_match_backend():
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[2] / "shared" / "parity-fixtures.json"
+    if not path.exists():
+        pytest.skip("run backend/scripts/gen_parity.py first")
+    fx = json.loads(path.read_text(encoding="utf-8"))
+    defs = fx["routeDefinitions"]
+    for i, case in enumerate(fx["routeCases"]):
+        r = pages_core.resolve_route(defs[case["definition"]], case["answers"])
+        assert r["pages"] == case["pages"], i
+
+
+def test_landing_moves_to_earliest_refill_when_current_page_removed():
+    tw = twenty_page_definition()
+    base = {f["id"]: "x" for f in tw["fields"] if f["id"].endswith("_v")}
+    base["p2_mode"] = "skip"
+    base["p18_shortcut"] = False
+    # Drop early answers so a refill is genuinely required.
+    for k in ("p4_v", "p5_v"):
+        base.pop(k, None)
+    route = pages_core.resolve_route(tw, base)
+    assert "w03" not in route["pages"]
+    # Filler was on w03 (now off-route) -> lands on the earliest page needing refill.
+    page, reason = pages_core.landing_page(tw, route, "w03")
+    assert page == "w04"
+    assert reason == "earliest_refill"
+    # If the current page is still on the route, it is kept.
+    kept, why = pages_core.landing_page(tw, route, "w05")
+    assert kept == "w05" and why == "kept"
+
+
+def test_route_edges_reject_script_keys():
+    bad = wizard_definition()
+    bad["pages"][0]["edges"][0]["script"] = "goto('p_submit')"
+    codes = {e["code"] for e in validate_definitions(bad["fields"], bad)}
+    assert "edge_shape" in codes
+
+
+def test_field_must_belong_to_page():
+    bad = wizard_definition()
+    del bad["fields"][0]["pageId"]
+    codes = {e["code"] for e in validate_definitions(bad["fields"], bad)}
+    assert "field_page" in codes
+
+
+def test_paged_submit_reports_required_only_on_route(client):
+    v = client.get(f"/api/forms/{WIZARD_FORM_ID}").json()["versions"][0]["id"]
+    d = client.post("/api/drafts", json={"versionId": v, "answers": {"applicant_type": "person"}}, headers={"X-User": "clerk"}).json()
+    r = client.post(
+        f"/api/drafts/{d['id']}/submit",
+        json={"requestNo": "REQ-" + str(uuid.uuid4()), "draftRevision": 0,
+              "answers": {"applicant_type": "person"}, "stash": {}},
+        headers={"X-User": "clerk"},
+    )
+    assert r.status_code == 422
+    ids = {e["fieldId"] for e in r.json()["detail"]["errors"]}
+    # Only person-page required fields (org/handler pages are off-route).
+    assert ids == {"person_name", "person_id"}
